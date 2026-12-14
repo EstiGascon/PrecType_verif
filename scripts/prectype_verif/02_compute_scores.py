@@ -42,6 +42,7 @@ from config import (
     COLORS, NICE_NAMES,
 )
 import config as _cfg
+from utils import tolerance_suffix
 
 PRECIP_TYPES = [t for t in PTYPE_CODES if SYNOP_CODES.get(t)]  # skip wetsnow
 PROB_BINS    = np.arange(0, 101, 10)
@@ -444,10 +445,15 @@ def main() -> None:
                         help="MARS expver, e.g. 0001  (overrides config.py)")
     parser.add_argument("--stream", default=_CFG_STREAM,
                         help="MARS stream, e.g. enfo  (overrides config.py)")
+    parser.add_argument("--radius-km", type=float, default=0.0,
+                        help="Spatial tolerance of the run to read (default 0 = strict).")
+    parser.add_argument("--obs-window-h", type=int, default=0,
+                        help="Observation time window of the run to read (default 0 = strict).")
     args = parser.parse_args()
 
-    # Rebuild RUN_TAG-dependent paths
-    run_tag = f"{args.season}_{args.stream}_{args.expver}"
+    # Rebuild RUN_TAG-dependent paths (with the tolerance suffix, if any)
+    run_tag = (f"{args.season}_{args.stream}_{args.expver}"
+               + tolerance_suffix(args.radius_km, args.obs_window_h))
     _cfg.RUN_TAG       = run_tag
     _cfg.PATH_PREVERIF = _cfg._BASE / "VERIF_ptype_all" / "DATA_preVerif" / run_tag
     _cfg.PATH_RESULTS  = Path("/home/moeg/PrecType_verif/verification_results") / run_tag

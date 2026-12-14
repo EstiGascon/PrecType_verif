@@ -13,22 +13,35 @@
 # compute_scores job once all dataset jobs have finished.
 #
 # Usage:
-#   ksh run_pipeline.sh [SEASON] [EXPVER] [STREAM]
+#   ksh run_pipeline.sh [SEASON] [EXPVER] [STREAM] [RADIUS_KM] [WINDOW_H]
+#
+# Optional tolerance (default 0 0 = strict verification):
+#   RADIUS_KM  a member counts if it forecasts the type at ANY grid point
+#              within this radius of the station
+#   WINDOW_H   the type counts as observed if reported within +/- WINDOW_H h
+#   Results then go to <run tag>_r<RADIUS_KM>km_t<WINDOW_H>h.
 #
 # Examples:
 #   ksh run_pipeline.sh 2024_2025
 #   ksh run_pipeline.sh 2024_2025 0001 enfo        # operational IFS
 #   ksh run_pipeline.sh 2024_2025 xxxx enfo        # research experiment
+#   ksh run_pipeline.sh 2026_cold j1l9 enfo 20 2   # 20 km, +/- 2 h tolerance
 # ============================================================================
 
 SEASON=${1:-"2024_2025"}
 EXPVER=${2:-"0001"}
 STREAM=${3:-"enfo"}
-RUN_TAG="${SEASON}_${STREAM}_${EXPVER}"
+RADIUS_KM=${4:-0}
+WINDOW_H=${5:-0}
 WORKERS=4
+PREP_OPTS=""   # extra options for 01_prepare_dataset.py, set per run below
 
 SCRIPT_DIR=$(dirname "$0")
 ROOT_DIR="${SCRIPT_DIR}/../.."
+
+TOL_OPTS="--radius-km ${RADIUS_KM} --obs-window-h ${WINDOW_H}"
+TOL_SUFFIX=$(cd "${ROOT_DIR}" && python3 -c "from utils import tolerance_suffix; print(tolerance_suffix(${RADIUS_KM}, ${WINDOW_H}))") || exit 1
+RUN_TAG="${SEASON}_${STREAM}_${EXPVER}${TOL_SUFFIX}"
 
 mkdir -p "${ROOT_DIR}/logs"
 
@@ -50,6 +63,14 @@ case "${SEASON}_${EXPVER}" in
         # Operational IFS – winter 2025-2026, Oct 2025 to Mar 2026
         ChunkS_arr=(20251001 20251101 20251201 20260101 20260201 20260301)
         ChunkF_arr=(20251031 20251130 20251231 20260131 20260228 20260331)
+        ;;
+    "2026_cold_0001"|"2026_cold_j1l9")
+        # 2026 cold-season comparison of the ENS hybrid j1l9 against op ENS:
+        # 10 Feb-30 Apr and 1 Oct-26 Nov 2026.  Both are scored on the 50
+        # perturbed members only (op still had a CF until 50r1, 12 May 2026).
+        ChunkS_arr=(20260210 20260301 20260401 20261001 20261101)
+        ChunkF_arr=(20260228 20260331 20260430 20261031 20261126)
+        PREP_OPTS="--pf-only"
         ;;
     *)
         echo "Unknown season/expver combination '${SEASON}_${EXPVER}'. Edit ChunkS/ChunkF arrays."
@@ -73,7 +94,7 @@ for ind in $(seq 0 ${len}); do
           --error="${ROOT_DIR}/logs/verif_prep_%j.err" \
           --time=1-00:00:00 --mem=128G --cpus-per-task=${WORKERS} \
            --wrap="cd ${ROOT_DIR} && python3 scripts/prectype_verif/01_prepare_dataset.py \
-                  ${START} ${END} --workers ${WORKERS} --expver ${EXPVER} --stream ${STREAM}")
+                  ${START} ${END} --workers ${WORKERS} --season ${SEASON} --expver ${EXPVER} --stream ${STREAM} ${PREP_OPTS} ${TOL_OPTS}")
 
     echo "  Prep job ${ind}: ${START}→${END}  (JID=${JID})"
     PREP_JOBS="${PREP_JOBS}:${JID}"
@@ -88,7 +109,7 @@ SCORE_JID=$(sbatch --parsable \
             --error="${ROOT_DIR}/logs/verif_scores_%j.err" \
             --time=02:00:00 --mem=32G \
             --dependency=afterok:${PREP_JOBS} \
-            --wrap="cd ${ROOT_DIR} && python3 scripts/prectype_verif/02_compute_scores.py --expver ${EXPVER} --stream ${STREAM} --season ${SEASON}")
+            --wrap="cd ${ROOT_DIR} && python3 scripts/prectype_verif/02_compute_scores.py --expver ${EXPVER} --stream ${STREAM} --season ${SEASON} ${TOL_OPTS}")
 
 echo ""
 echo "Score job submitted (JID=${SCORE_JID}), depends on: ${PREP_JOBS}"

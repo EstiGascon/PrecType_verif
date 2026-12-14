@@ -65,6 +65,41 @@ def load_data(data_path: Path) -> pd.DataFrame:
     return pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
 
 
+_CASE_KEYS = ["forecast_date", "forecast_step"]
+
+
+def restrict_to_common_cases(dfs: list[pd.DataFrame]) -> list[pd.DataFrame]:
+    """Keep only the (forecast_date, forecast_step) pairs present in every run.
+
+    Use when comparing two systems over the same period (e.g. an experiment
+    against the operational ENS), so a date or step missing from one system
+    cannot change the sample of the other.  Stations need no extra matching:
+    they come from the same SYNOP files and orography filter for every run.
+    """
+    common = None
+    for df in dfs:
+        keys = set(map(tuple, df[_CASE_KEYS].drop_duplicates().to_numpy()))
+        common = keys if common is None else common & keys
+    common_idx = pd.MultiIndex.from_tuples(sorted(common), names=_CASE_KEYS)
+    return [df[pd.MultiIndex.from_frame(df[_CASE_KEYS]).isin(common_idx)]
+            .reset_index(drop=True) for df in dfs]
+
+
+def load_series(series: list, common_cases: bool) -> list[tuple[str, pd.DataFrame]]:
+    """Load every (DIR, LABEL) series, optionally restricted to common cases."""
+    labels, dfs = [], []
+    for data_dir, label in series:
+        print(f"Loading {label} from {data_dir} ...")
+        labels.append(label)
+        dfs.append(load_data(Path(data_dir)))
+    if common_cases:
+        dfs = restrict_to_common_cases(dfs)
+    for label, df in zip(labels, dfs):
+        print(f"  {label}: {df['forecast_date'].nunique()} forecast dates, "
+              f"{len(df):,} matched pairs")
+    return list(zip(labels, dfs))
+
+
 def aroc_by_day(df: pd.DataFrame) -> dict:
     days = sorted(DAY_GROUPS.keys())
     out: dict = {}
@@ -105,17 +140,20 @@ def main() -> None:
              "order (oldest first); the last one is treated as 'current'.",
     )
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--common-cases", action="store_true",
+                        help="Score every run only on the (forecast_date, "
+                             "forecast_step) pairs present in all runs.")
+    parser.add_argument("--title", help="Figure title (default: labels joined by 'vs')")
     args = parser.parse_args()
 
-    series_aroc = []
-    for data_dir, label in args.series:
-        print(f"Loading {label} from {data_dir} ...")
-        series_aroc.append((label, aroc_by_day(load_data(Path(data_dir)))))
+    series_aroc = [(label, aroc_by_day(df))
+                   for label, df in load_series(args.series, args.common_cases)]
 
     days = sorted(DAY_GROUPS.keys())
     n = len(series_aroc)
     fig, axes = plt.subplots(3, 2, figsize=(18, 12), constrained_layout=True)
     fig.suptitle(
+        args.title or
         "AROC by Forecast Day — " + " vs ".join(label for label, _ in series_aroc),
         fontsize=20, fontweight="bold",
     )

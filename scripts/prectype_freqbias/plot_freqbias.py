@@ -35,6 +35,7 @@ from config import (
     SEASON as _CFG_SEASON, EXPVER as _CFG_EXPVER, STREAM as _CFG_STREAM,
 )
 import config as _cfg
+from utils import tolerance_suffix
 
 ACTIVE_TYPES = [t for t in PTYPE_CODES if SYNOP_CODES.get(t)]
 
@@ -189,9 +190,14 @@ def main() -> None:
     parser.add_argument("--ymax", type=float, default=None,
                         help="Fixed upper y-axis limit for all FBI panels "
                              "(useful for side-by-side comparisons between runs)")
+    parser.add_argument("--radius-km", type=float, default=0.0,
+                        help="Spatial tolerance of the run to read (default 0 = strict).")
+    parser.add_argument("--obs-window-h", type=int, default=0,
+                        help="Observation time window of the run to read (default 0 = strict).")
     args = parser.parse_args()
 
-    run_tag = f"{args.season}_{args.stream}_{args.expver}"
+    run_tag = (f"{args.season}_{args.stream}_{args.expver}"
+               + tolerance_suffix(args.radius_km, args.obs_window_h))
     _cfg.RUN_TAG       = run_tag
     _cfg.PATH_FREQBIAS = _cfg._BASE / "VERIF_ptype_all" / "DATA_freqbias" / run_tag
     _cfg.PATH_RESULTS  = Path("/home/moeg/PrecType_verif/verification_results") / run_tag

@@ -145,6 +145,10 @@ This submits:
    - Reads SYNOP BUFR and filters stations by area + orography (±200 m).
    - Interpolates all 51 members to station locations in **one** batch KDTree query per date.
    - Applies per-type precipitation rate thresholds (from `PRECIP_THRESHOLD` in `config.py`).
+   - `prob_snow` counts members forecasting **snow or wet snow** (GRIB codes 5 and 6,
+     `PTYPE_COMBINE_CODES` in `config.py`), because SYNOP present weather cannot
+     tell them apart — the same rule as the frequency bias. `prob_wetsnow` is code 6 only.
+     Matched pairs prepared before December 2026 used code 5 only for `prob_snow`.
    - Saves matched obs/forecast pairs to  
      `.../DATA_preVerif/2025_2026_enfo_0001/matched_pairs_YYYYMMDD.parquet`
 
@@ -329,6 +333,98 @@ import pandas as pd
 df_op  = pd.read_csv("verification_results/2024_2025_enfo_0001/summary_scores.csv")
 df_exp = pd.read_csv("verification_results/2024_2025_enfo_xxxx/summary_scores.csv")
 ```
+
+---
+
+### Optional spatial and temporal tolerance
+
+A precipitation type (typically freezing rain) may be forecast one or two grid
+boxes away from the station, or observed an hour or two before or after the
+valid time.  Two optional settings, off by default, make the verification
+tolerant of such near misses:
+
+| Option | Meaning |
+|---|---|
+| `--radius-km R` | a member counts as forecasting the type if it does so at **any** grid point within *R* km of the station (the nearest grid point is always included). On O1280 (~9 km), 1–2 grid boxes ≈ 10–20 km |
+| `--obs-window-h H` | the type counts as observed if the station reported it at **any** hour within ±*H* h of the valid time (station set = stations reporting at the valid time; other hours matched by station location) |
+
+The time window is applied to the observations because SYNOP is hourly,
+whereas the retrieved forecasts are 3-hourly (op) or 6-hourly (j1l9).  The
+tolerance applies to all precipitation types, and identically to AROC,
+reliability and frequency bias.  With both at 0 the results are exactly the
+strict nearest-grid-point / valid-time verification.
+
+Runs with a tolerance get a suffix on their run tag (e.g.
+`2026_cold_enfo_j1l9_r20km_t2h`), so they never overwrite strict results; raw
+GRIB and SYNOP are shared.  Pass the two values as extra arguments:
+
+```bash
+ksh scripts/prectype_verif/run_pipeline.sh   2026_cold j1l9 enfo 20 2
+ksh scripts/prectype_freqbias/run_freqbias.sh 2026_cold j1l9 enfo 20 2
+ksh scripts/prectype_verif/run_pipeline.sh   2026_cold 0001 enfo 20 2
+ksh scripts/prectype_freqbias/run_freqbias.sh 2026_cold 0001 enfo 20 2
+ksh scripts/prectype_verif/compare_j1l9_vs_op.sh 20 2
+```
+
+Interpretation: a tolerance raises both the forecast probabilities and the
+observed frequency, so scores are **not comparable** between runs with
+different tolerances (FBI in particular increases).  Compare systems only at
+the same setting.
+
+---
+
+### Comparing a research experiment with the operational ENS (example: j1l9)
+
+The ENS hybrid RD experiment **j1l9** is archived only from 10 Feb 2026, so
+it is verified against the operational ENS over the cold-season days of
+2026 it covers: **10 Feb–30 Apr and 1 Oct–26 Nov 2026** (season tag
+`2026_cold`, run tags `2026_cold_enfo_j1l9` and `2026_cold_enfo_0001`).
+
+What differs from an operational run, and how it is handled:
+
+| j1l9 archive | Handling |
+|---|---|
+| `class=rd` (op is `class=od`) | `mars_retrieve.ksh` uses `class=od` for 4-digit expvers and `class=rd` otherwise (6th argument overrides) |
+| No total precip rate `tprate` (260048) | The four components 228218/228219/228220/228221 are retrieved and `utils.load_ens_grib()` sums them into the total rate |
+| 50 PF members, no CF | Op still had a CF until 50r1 (12 May 2026); both runs are prepared with `--pf-only` so both use 50 members |
+| 6-hourly steps | The comparison uses only (forecast date, step) pairs present in both runs (`--common-cases`), so op is scored on 6-hourly steps too |
+| 22 dates missing in the period (18–22 Feb, 26 and 28 Feb, 4, 6–12 and 20–22 Mar, 15, 29 and 30 Apr, 26 Nov) | Excluded from both runs by `--common-cases` |
+
+Steps (from the repository root):
+
+```bash
+# 1. SYNOP. 10 Feb-15 Apr is symlinked from SYNOP/2025_2026; retrieve the rest
+#    (valid dates run up to 7 days after the last forecast date)
+ksh scripts/retrieval/retrieve_synop.ksh 2026_cold 2026-04-16 2026-05-07
+ksh scripts/retrieval/retrieve_synop.ksh 2026_cold 2026-10-01 2026-11-26
+
+# 2. ENS GRIB. Op 10 Feb-31 Mar is symlinked from raw/2025_2026_enfo_0001
+cd scripts/retrieval
+ksh submit_parallel_mars.ksh 2026_cold 0001 enfo
+ksh submit_parallel_mars.ksh 2026_cold j1l9 enfo
+cd ../..
+
+# 3. Matched pairs and per-run scores
+ksh scripts/prectype_verif/run_pipeline.sh 2026_cold 0001 enfo
+ksh scripts/prectype_verif/run_pipeline.sh 2026_cold j1l9 enfo
+
+# 4. Frequency bias at the 5 rate thresholds (both runs use --pf-only)
+ksh scripts/prectype_freqbias/run_freqbias.sh 2026_cold 0001 enfo
+ksh scripts/prectype_freqbias/run_freqbias.sh 2026_cold j1l9 enfo
+
+# 5. Both systems in the same plots (AROC by day, reliability, frequency bias)
+ksh scripts/prectype_verif/compare_j1l9_vs_op.sh
+```
+
+Plots go to `verification_results/2026_cold_enfo_j1l9_vs_0001/` (frequency
+bias in its `freqbias/` sub-directory: one figure per lead-time group, FBI vs
+threshold per type, with the operational threshold marked).
+`compute_freqbias.py` also writes `freqbias_counts_by_step.parquet`, the sums
+per forecast date and step that `compare_freqbias.py` restricts to common
+cases.
+
+Forecasts started after 19 Nov 2026 have no observations yet for their
+longest lead times; this affects both systems equally.
 
 ---
 

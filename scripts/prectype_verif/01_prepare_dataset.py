@@ -20,7 +20,15 @@ Replaces:
   - point_ptype_pandas.ipynb
 
 Usage:
-    python 01_prepare_dataset.py START_YYYYMMDD END_YYYYMMDD [--workers N]
+    python 01_prepare_dataset.py START_YYYYMMDD END_YYYYMMDD [--workers N] [--pf-only]
+                                 [--radius-km R] [--obs-window-h H]
+
+Optional tolerance (both off by default = strict verification):
+    --radius-km R      a member counts if it forecasts the type at ANY grid point
+                       within R km of the station (nearest point always included)
+    --obs-window-h H   the type counts as observed if the station reported it at
+                       any hour within +/- H h of the valid time
+    Output then goes to DATA_preVerif/<run tag>_r<R>km_t<H>h/.
 
 Output:
     {PATH_PREVERIF}/matched_pairs_{YYYYMMDD}.parquet  (one per forecast date)
@@ -41,7 +49,7 @@ sys.path.insert(0, str(_ROOT))
 from config import (
     AREA, OROG_THRESHOLD_M, N_MEMBERS, STEPS,
     PARAM_PTYPE, PARAM_PRATE,
-    PTYPE_CODES, PRECIP_THRESHOLD, SYNOP_CODES,
+    PTYPE_CODES, PTYPE_COMBINE_CODES, PRECIP_THRESHOLD, SYNOP_CODES,
     PATH_SYNOP, PATH_OROG, EXCLUDE_DATES,
     SEASON as _CFG_SEASON, EXPVER as _CFG_EXPVER, STREAM as _CFG_STREAM,
 )
@@ -50,7 +58,9 @@ from utils import (
     valid_date_hour, find_synop_bufr,
     build_orog_filter, read_synop_raw, filter_synop_obs,
     read_synop_df, extract_synop_arrays_df, extract_synop_arrays, apply_orog_filter,
-    classify_synop, load_ens_grib, build_station_batch_index,
+    classify_synop, load_ens_grib,
+    build_station_neighbourhood, member_hits, expand_hours,
+    apply_obs_time_window, observed_types, tolerance_suffix,
 )
 
 
@@ -61,6 +71,8 @@ def process_date(
     orog_tree,
     orog_values: np.ndarray,
     obs_cache: dict | None = None,
+    pf_only: bool = False,
+    radius_km: float = 0.0,
 ) -> tuple:
     """
     Process one forecast date in four phases:
@@ -92,7 +104,7 @@ def process_date(
     # ── Phase 1: Load GRIB with earthkit.data ─────────────────────────────────
     try:
         ptype_vals, prate_vals, field_steps, grid_lats, grid_lons = load_ens_grib(
-            grib_path, PARAM_PTYPE, PARAM_PRATE
+            grib_path, PARAM_PTYPE, PARAM_PRATE, pf_only=pf_only
         )
     except Exception as exc:
         return fdate, 0, len(STEPS), f"GRIB read error: {exc}"
@@ -142,8 +154,10 @@ def process_date(
     #   grid_idx_for_unique[i]  = flat GRIB grid index for unique station i
     #   inverse_idx[j]          = index into unique stations for concat position j
     #   n_per_step[k]           = number of stations in the k-th step_obs entry
-    grid_idx_for_unique, inverse_idx, n_per_step = build_station_batch_index(
-        grid_lats, grid_lons, step_obs
+    # grid_idx_for_unique has shape (n_unique, k): the nearest grid point plus,
+    # if radius_km > 0, every grid point within radius_km (k = 1 when strict).
+    grid_idx_for_unique, inverse_idx, n_per_step = build_station_neighbourhood(
+        grid_lats, grid_lons, step_obs, radius_km
     )
 
     # ── Phase 4: Per-step probability computation (numpy fancy-indexing only) ──
@@ -155,7 +169,7 @@ def process_date(
     for (step, obs_df), n_st in zip(step_obs.items(), n_per_step):
         # Recover the grid indices for this step's stations from the batch result
         step_inv = inverse_idx[cursor : cursor + n_st]
-        grid_idx = grid_idx_for_unique[step_inv]   # (n_st,) grid indices
+        grid_idx = grid_idx_for_unique[step_inv]   # (n_st, k) grid indices
         cursor  += n_st
 
         # Select all member fields for this step from the pre-loaded 2-D arrays
@@ -164,8 +178,8 @@ def process_date(
         prate_step  = prate_vals[mask]             # (n_members, n_grid)
 
         # Extract at station grid points: pure numpy fancy-indexing
-        ptype_at_st = ptype_step[:, grid_idx]      # (n_members, n_st)
-        prate_at_st = prate_step[:, grid_idx]      # (n_members, n_st)
+        ptype_at_st = ptype_step[:, grid_idx]      # (n_members, n_st, k)
+        prate_at_st = prate_step[:, grid_idx]      # (n_members, n_st, k)
 
         # Per-type ensemble probability
         # Divide by the actual member count in the loaded data so this is
@@ -174,11 +188,17 @@ def process_date(
         probs: dict = {}
         for ptype_name, ptype_code in PTYPE_CODES.items():
             thr = PRECIP_THRESHOLD.get(ptype_name, 0.02)
-            matched = (ptype_at_st == ptype_code) & (prate_at_st >= thr)
+            # SYNOP cannot tell dry snow from wet snow, so prob_snow counts
+            # members forecasting either GRIB code (same as compute_freqbias).
+            # prob_wetsnow stays code 6 only.
+            codes = PTYPE_COMBINE_CODES.get(ptype_name, [ptype_code])
+            # member forecasts the type at ANY of the station's k grid points
+            matched = member_hits(ptype_at_st, prate_at_st, codes, thr)
             probs[f"prob_{ptype_name}"] = matched.sum(axis=0) / n_members_actual * 100.0
 
-        # Binary observed classification from SYNOP ww codes
-        obs_bins = classify_synop(obs_df["ww"].values, SYNOP_CODES)
+        # Binary observed classification from SYNOP ww codes (over the
+        # +/- obs_window_h window if apply_obs_time_window was used)
+        obs_bins = observed_types(obs_df, SYNOP_CODES)
 
         valid_date, valid_hour = valid_date_hour(fdate, step)
         row: dict = {
@@ -232,13 +252,29 @@ def main() -> None:
                              "original reference pipeline exactly, but much slower and "
                              "cannot be mixed with earthkit GRIB loading in the same "
                              "process, so it is done per-date inside each worker).")
+    parser.add_argument("--pf-only", action="store_true",
+                        help="Drop the control forecast and use only the perturbed "
+                             "members, e.g. to compare a 51-member ENS with a "
+                             "50-member one on equal ensemble size.")
+    parser.add_argument("--radius-km", type=float, default=0.0,
+                        help="Spatial tolerance: a member counts if it forecasts the "
+                             "type at ANY grid point within this radius of the station "
+                             "(default 0 = nearest grid point only).")
+    parser.add_argument("--obs-window-h", type=int, default=0,
+                        help="Temporal tolerance: the type counts as observed if the "
+                             "station reported it at any hour within +/- this many "
+                             "hours of the valid time (default 0 = valid time only).")
     args = parser.parse_args()
+    if args.obs_window_h > 0 and args.obs_source != "eccodes":
+        parser.error("--obs-window-h needs --obs-source eccodes")
 
     # Rebuild RUN_TAG-dependent paths from CLI args so different runs
-    # never overwrite each other's data.
-    run_tag = f"{args.season}_{args.stream}_{args.expver}"
+    # never overwrite each other's data.  Raw GRIB is shared by all tolerance
+    # settings; the matched pairs get the tolerance suffix.
+    base_tag = f"{args.season}_{args.stream}_{args.expver}"
+    run_tag  = base_tag + tolerance_suffix(args.radius_km, args.obs_window_h)
     _cfg.RUN_TAG      = run_tag
-    _cfg.PATH_RAW     = _cfg._BASE / "VERIF_ptype_all" / "raw"           / run_tag
+    _cfg.PATH_RAW     = _cfg._BASE / "VERIF_ptype_all" / "raw"           / base_tag
     _cfg.PATH_PREVERIF= _cfg._BASE / "VERIF_ptype_all" / "DATA_preVerif" / run_tag
     _cfg.PATH_SYNOP   = _cfg._BASE / "VERIF_ptype_all" / "SYNOP"         / args.season
 
@@ -266,6 +302,10 @@ def main() -> None:
     print(f"Run tag : {run_tag}")
     print(f"Dates   : {args.start_date} → {args.end_date} ({len(fdates)} days)")
     print(f"Workers : {args.workers}")
+    print(f"Members : {'perturbed only (CF dropped)' if args.pf_only else 'all in GRIB'}")
+    print(f"Spatial tolerance : {args.radius_km:g} km"
+          f"{' (nearest grid point only)' if args.radius_km <= 0 else ' (any grid point within)'}")
+    print(f"Obs time window   : +/- {args.obs_window_h} h")
     print(f"Output  : {_cfg.PATH_PREVERIF}")
     print()
 
@@ -283,6 +323,8 @@ def main() -> None:
         for fdate in fdates:
             for step in STEPS:
                 needed.add(valid_date_hour(fdate, step))
+        anchors = set(needed)
+        needed  = expand_hours(anchors, args.obs_window_h)   # neighbouring hours too
         needed_dates = sorted({vd for vd, _ in needed})
 
         print(f"Loading SYNOP obs (eccodes / parquet cache) for {len(needed_dates)} dates ...")
@@ -308,12 +350,19 @@ def main() -> None:
         n_obs = sum(1 for v in obs_cache.values() if v is not None and len(v) > 0)
         print(f"  {n_obs}/{len(obs_cache)} (date, hour) pairs have valid obs\n")
 
+        if args.obs_window_h > 0:
+            print(f"Applying +/- {args.obs_window_h} h observation window ...")
+            windowed  = apply_obs_time_window(obs_cache, args.obs_window_h, SYNOP_CODES)
+            obs_cache = {k: windowed[k] for k in anchors if k in windowed}
+            print("  done\n")
+
     t0 = datetime.now()
     results = []
 
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         futures = {
-            pool.submit(process_date, fdate, orog_tree, orog_values, obs_cache): fdate
+            pool.submit(process_date, fdate, orog_tree, orog_values, obs_cache,
+                        args.pf_only, args.radius_km): fdate
             for fdate in fdates
         }
         for fut in as_completed(futures):

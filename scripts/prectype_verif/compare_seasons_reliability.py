@@ -20,7 +20,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 
-from compare_seasons_aroc import PRECIP_TYPES, load_data, _style_for
+from compare_seasons_aroc import PRECIP_TYPES, load_series, _style_for
 from config import COLORS, NICE_NAMES
 
 PROB_BINS = np.arange(0, 101, 10)
@@ -69,12 +69,14 @@ def main() -> None:
     parser.add_argument("--type", choices=PRECIP_TYPES,
                         help="If given, plot only this precip type on a single "
                              "axes instead of the full grid of all types.")
+    parser.add_argument("--common-cases", action="store_true",
+                        help="Score every run only on the (forecast_date, "
+                             "forecast_step) pairs present in all runs.")
+    parser.add_argument("--title", help="Figure title (default: labels joined by 'vs')")
     args = parser.parse_args()
 
-    series_rel = []
-    for data_dir, label in args.series:
-        print(f"Loading {label} from {data_dir} ...")
-        series_rel.append((label, reliability_overall(load_data(Path(data_dir)))))
+    series_rel = [(label, reliability_overall(df))
+                  for label, df in load_series(args.series, args.common_cases)]
 
     n = len(series_rel)
 
@@ -82,7 +84,7 @@ def main() -> None:
         ptype = args.type
         fig, ax = plt.subplots(figsize=(10, 10), constrained_layout=True)
         fig.suptitle(
-            f"Reliability — {NICE_NAMES[ptype]} — " +
+            args.title or f"Reliability — {NICE_NAMES[ptype]} — " +
             " vs ".join(label for label, _ in series_rel),
             fontsize=18, fontweight="bold",
         )
@@ -118,7 +120,7 @@ def main() -> None:
         return
     fig, axes = plt.subplots(3, 2, figsize=(18, 12), constrained_layout=True)
     fig.suptitle(
-        "Reliability — " + " vs ".join(label for label, _ in series_rel),
+        args.title or "Reliability — " + " vs ".join(label for label, _ in series_rel),
         fontsize=20, fontweight="bold",
     )
     axes = axes.flatten()

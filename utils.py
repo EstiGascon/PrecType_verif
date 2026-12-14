@@ -77,6 +77,48 @@ def find_synop_bufr(path_synop: Path, valid_date: int) -> Optional[Path]:
 # Old GRIB files may store precip rate under a different paramId (228219)
 _PRATE_PARAM_ALIASES = {260048, 228219}
 
+# Some experiments (e.g. j1l9) do not archive tprate (260048).  It is then the
+# sum of its four components, all in native kg m-2 s-1:
+# crr (228218) + lsrr (228219) + csfr (228220) + lssfr (228221).
+_PRATE_COMPONENTS = (228218, 228219, 228220, 228221)
+
+
+def _member_step_key(field) -> tuple[int, int]:
+    """(ensemble member, step) of a field; the control forecast is member 0."""
+    try:
+        number = field.metadata("number")   # earthkit 1.x: no default= argument
+    except KeyError:
+        number = 0
+    return int(number or 0), int(field.metadata("step"))
+
+
+def _prate_from_components(fl, ptype_fields: list) -> np.ndarray | None:
+    """Total precip rate (kg m-2 s-1) summed from its four components.
+
+    Returns None unless the file holds all four components and no tprate.
+    The sum is aligned to ptype_fields by (member, step), so it does not
+    depend on the order MARS writes the fields in.
+    """
+    params = {int(f.metadata("paramId")) for f in fl}
+    if 260048 in params or not set(_PRATE_COMPONENTS) <= params:
+        return None
+    by_param: dict = {pid: {} for pid in _PRATE_COMPONENTS}
+    for f in fl:
+        pid = int(f.metadata("paramId"))
+        if pid in by_param:
+            by_param[pid][_member_step_key(f)] = f
+    keys = [_member_step_key(f) for f in ptype_fields]
+    for pid, fields in by_param.items():
+        missing = [k for k in keys if k not in fields]
+        if missing:
+            raise ValueError(f"paramId {pid} missing for (member, step) {missing[:5]}"
+                             f"{' ...' if len(missing) > 5 else ''}")
+    return np.array(
+        [sum(by_param[pid][k].to_numpy(flatten=True) for pid in _PRATE_COMPONENTS)
+         for k in keys],
+        dtype=np.float32,
+    )
+
 
 def _fieldlist_from_path(path: Path):
     """Return an earthkit FieldList from a file path."""
@@ -102,6 +144,7 @@ def load_ens_grib(
     param_ptype: int,
     param_prate: int,
     prate_path: Optional[Path] = None,
+    pf_only: bool = False,
 ) -> tuple[
     np.ndarray,   # ptype_vals  : (n_fields, n_grid)
     np.ndarray,   # prate_vals  : (n_fields, n_grid)  – normalized to mm/h
@@ -112,11 +155,16 @@ def load_ens_grib(
     """
     Load one per-date ENS GRIB file using earthkit.data.
 
-    Supports two layouts:
+    Supports three layouts:
     - Combined: both ptype and prate in grib_path (new pipeline output).
     - Split:    ptype in grib_path, prate in prate_path (old archive format).
+    - Components: ptype and the four precip rate components in grib_path,
+      without tprate (experiments that do not archive 260048, e.g. j1l9).
 
     The prate paramId can be either 260048 (new) or 228219 (old alias).
+
+    pf_only=True drops the control forecast (member 0), so that an ENS that
+    still has a CF can be compared with one that has only the 50 PF.
 
     Returns
     -------
@@ -127,16 +175,35 @@ def load_ens_grib(
     grid_lats   : float64 array  (n_grid,)
     grid_lons   : float64 array  (n_grid,)
     """
+    def keep(fields: list) -> list:
+        return [f for f in fields if _member_step_key(f)[0] != 0] if pf_only else fields
+
     fl_main = _fieldlist_from_path(grib_path)
 
     # Extract ptype fields (always in grib_path)
-    ptype_fields = _filter_by_param(fl_main, {param_ptype})
+    ptype_fields = keep(_filter_by_param(fl_main, {param_ptype}))
     if not ptype_fields:
         raise ValueError(f"GRIB file {grib_path} missing paramId={param_ptype}")
 
+    # Grid geometry from first ptype field
+    grid_lats, grid_lons = _grid_lats_lons(ptype_fields[0])
+
+    # 2-D arrays: (n_fields, n_grid_points)
+    ptype_vals = np.array([f.to_numpy(flatten=True) for f in ptype_fields],
+                          dtype=np.float32)
+    steps_pt = np.array([int(f.metadata("step")) for f in ptype_fields], dtype=np.int16)
+
+    # Components layout: tprate rebuilt from crr + lsrr + csfr + lssfr, which
+    # are native kg m-2 s-1 -> x3600 = mm/h.  Checked first, because 228219
+    # on its own is the old already-in-mm/h alias handled below.
+    if prate_path is None:
+        prate_vals = _prate_from_components(fl_main, ptype_fields)
+        if prate_vals is not None:
+            return ptype_vals, prate_vals * 3600.0, steps_pt, grid_lats, grid_lons
+
     # Extract prate fields – from prate_path if given, otherwise from grib_path
     prate_src = _fieldlist_from_path(prate_path) if prate_path else fl_main
-    prate_fields = _filter_by_param(prate_src, _PRATE_PARAM_ALIASES | {param_prate})
+    prate_fields = keep(_filter_by_param(prate_src, _PRATE_PARAM_ALIASES | {param_prate}))
     if not prate_fields:
         raise ValueError(
             f"No prate field (paramIds {_PRATE_PARAM_ALIASES | {param_prate}}) "
@@ -149,12 +216,6 @@ def load_ens_grib(
             f"prate field count ({len(prate_fields)})"
         )
 
-    # Grid geometry from first ptype field
-    grid_lats, grid_lons = _grid_lats_lons(ptype_fields[0])
-
-    # 2-D arrays: (n_fields, n_grid_points)
-    ptype_vals = np.array([f.to_numpy(flatten=True) for f in ptype_fields],
-                          dtype=np.float32)
     prate_vals = np.array([f.to_numpy(flatten=True) for f in prate_fields],
                           dtype=np.float32)
 
@@ -173,7 +234,6 @@ def load_ens_grib(
         prate_vals = prate_vals * 3600.0
 
     # Step metadata
-    steps_pt = np.array([int(f.metadata("step")) for f in ptype_fields], dtype=np.int16)
     steps_pr = np.array([int(f.metadata("step")) for f in prate_fields], dtype=np.int16)
 
     if not np.array_equal(steps_pt, steps_pr):
@@ -225,6 +285,21 @@ def build_station_batch_index(
     inverse_idx         : array(n_total,)  mapping concat positions → unique row
     n_per_step          : list(int)        number of stations in each step entry
     """
+    unique_coords, inverse_idx, n_per_step = _unique_station_coords(step_obs)
+
+    # ONE KDTree query for all unique station locations
+    tree = KDTree(np.column_stack([grid_lats, grid_lons]))
+    _, grid_idx_for_unique = tree.query(unique_coords)
+
+    return grid_idx_for_unique, inverse_idx, n_per_step
+
+
+def _unique_station_coords(step_obs: dict) -> tuple[np.ndarray, np.ndarray, list]:
+    """Deduplicated (lat, lon) of all stations over all steps.
+
+    Returns unique_coords (n_unique, 2), inverse_idx mapping each row of the
+    step-by-step concatenation to its unique station, and n_per_step.
+    """
     n_per_step = [len(df) for df in step_obs.values()]
 
     all_lats = np.concatenate([df["lat"].values for df in step_obs.values()])
@@ -239,12 +314,134 @@ def build_station_batch_index(
     # every station will be paired with the WRONG grid point.
     unique_coords, inverse_idx = np.unique(all_coords, axis=0, return_inverse=True)
     inverse_idx = inverse_idx.reshape(-1)  # some numpy versions return (n,1)
+    return unique_coords, inverse_idx, n_per_step
 
-    # ONE KDTree query for all unique station locations
-    tree = KDTree(np.column_stack([grid_lats, grid_lons]))
-    _, grid_idx_for_unique = tree.query(unique_coords)
 
-    return grid_idx_for_unique, inverse_idx, n_per_step
+# ── Optional spatial / temporal tolerance ─────────────────────────────────────
+#
+# Spatial: a member counts as forecasting a type at a station if it forecasts
+#   it at ANY grid point within radius_km of the station (the nearest grid
+#   point is always included).  radius_km = 0 -> nearest grid point only.
+# Temporal: a type counts as observed at a station if the station reported it
+#   at ANY hour within +/- obs_window_h of the valid time (same station
+#   location).  obs_window_h = 0 -> only the report at the valid time.
+# Both default to 0, which reproduces the strict verification exactly.
+
+EARTH_RADIUS_KM = 6371.0
+
+
+def tolerance_suffix(radius_km: float = 0.0, obs_window_h: int = 0) -> str:
+    """Run-tag suffix for a tolerance setting, e.g. '_r20km_t2h' ('' if strict)."""
+    suffix = ""
+    if radius_km > 0:
+        suffix += f"_r{radius_km:g}km"
+    if obs_window_h > 0:
+        suffix += f"_t{obs_window_h}h"
+    return suffix
+
+
+def _unit_xyz(lats: np.ndarray, lons: np.ndarray) -> np.ndarray:
+    """Points on the unit sphere, so KDTree distances are true chord lengths."""
+    la, lo = np.radians(lats), np.radians(lons)
+    return np.column_stack([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)])
+
+
+def build_station_neighbourhood(
+    grid_lats: np.ndarray,
+    grid_lons: np.ndarray,
+    step_obs: dict,
+    radius_km: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, list]:
+    """
+    Like build_station_batch_index(), but returns for each unique station the
+    grid points of its neighbourhood: shape (n_unique, k).
+
+    Column 0 is always the nearest grid point (identical to
+    build_station_batch_index), so radius_km = 0 gives k = 1 and the strict
+    nearest-gridpoint verification.  For radius_km > 0 the other columns hold
+    every grid point within radius_km (great-circle, via chord distance on the
+    unit sphere, so the radius is the same in km at every latitude).  Rows
+    with fewer neighbours are padded with the nearest point, which does not
+    change an "any point in the neighbourhood" test.
+    """
+    nearest, inverse_idx, n_per_step = build_station_batch_index(grid_lats, grid_lons, step_obs)
+    if radius_km <= 0:
+        return nearest[:, None], inverse_idx, n_per_step
+
+    unique_coords, _, _ = _unique_station_coords(step_obs)
+    tree = KDTree(_unit_xyz(grid_lats, grid_lons))
+    chord = 2.0 * np.sin(radius_km / (2.0 * EARTH_RADIUS_KM))
+    lists = tree.query_ball_point(_unit_xyz(unique_coords[:, 0], unique_coords[:, 1]), r=chord)
+
+    k = 1 + max((len(l) for l in lists), default=0)
+    nbr = np.repeat(nearest[:, None], k, axis=1)
+    for i, pts in enumerate(lists):
+        nbr[i, 1:1 + len(pts)] = pts
+    return nbr, inverse_idx, n_per_step
+
+
+def member_hits(
+    ptype_at: np.ndarray,
+    prate_at: np.ndarray,
+    codes,
+    threshold: float,
+) -> np.ndarray:
+    """
+    ptype_at, prate_at : (n_members, n_stations, k) values at each station's
+                         neighbourhood points.
+    Returns (n_members, n_stations) bool: the member forecasts one of `codes`
+    with rate >= threshold at ANY of the k points.
+    """
+    return (np.isin(ptype_at, codes) & (prate_at >= threshold)).any(axis=2)
+
+
+def expand_hours(keys, obs_window_h: int) -> set:
+    """All (valid_date, hour) within +/- obs_window_h of each key."""
+    out = set()
+    for vd, vh in keys:
+        t0 = datetime.strptime(str(vd), "%Y%m%d") + timedelta(hours=int(vh))
+        for dh in range(-obs_window_h, obs_window_h + 1):
+            t = t0 + timedelta(hours=dh)
+            out.add((int(t.strftime("%Y%m%d")), t.hour))
+    return out
+
+
+def apply_obs_time_window(obs_cache: dict, obs_window_h: int, synop_codes: dict) -> dict:
+    """
+    Add obs_<type> columns (0/1) to every obs DataFrame in obs_cache: 1 if the
+    station reported that type at any hour within +/- obs_window_h of the key's
+    time.  The station set stays that of the key's own hour; reports at the
+    other hours are matched by exact station location.  obs_cache must also
+    hold the neighbouring hours (see expand_hours).  No-op for obs_window_h=0.
+    """
+    if obs_window_h <= 0:
+        return obs_cache
+    out: dict = {}
+    for key, df in obs_cache.items():
+        if df is None or len(df) == 0:
+            out[key] = df
+            continue
+        frames = []
+        for wkey in expand_hours([key], obs_window_h):
+            w = obs_cache.get(wkey)
+            if w is not None and len(w) > 0:
+                frames.append(w[["lat", "lon", "ww"]])
+        win = pd.concat(frames, ignore_index=True)
+        bins = classify_synop(win["ww"].to_numpy(), synop_codes)
+        flags = (pd.DataFrame({"lat": win["lat"].to_numpy(), "lon": win["lon"].to_numpy(),
+                               **{f"obs_{t}": b for t, b in bins.items()}})
+                   .groupby(["lat", "lon"], as_index=False).max())
+        merged = df.merge(flags, on=["lat", "lon"], how="left", validate="many_to_one")
+        out[key] = merged.astype({f"obs_{t}": np.int8 for t in bins})
+    return out
+
+
+def observed_types(obs_df: pd.DataFrame, synop_codes: dict) -> dict[str, np.ndarray]:
+    """0/1 observed flag per type: the time-window columns if present
+    (apply_obs_time_window), otherwise the report at the valid time."""
+    if all(f"obs_{t}" in obs_df.columns for t in synop_codes):
+        return {t: obs_df[f"obs_{t}"].to_numpy(dtype=np.int8) for t in synop_codes}
+    return classify_synop(obs_df["ww"].values, synop_codes)
 
 
 # ── Orography filter ──────────────────────────────────────────────────────────

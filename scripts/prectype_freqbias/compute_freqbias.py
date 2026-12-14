@@ -26,10 +26,18 @@ This script replaces:
   - The bias-calculation sections of BIAS_prates_thewholeperiod_48r1.r
 
 Usage:
-    python compute_freqbias.py START_YYYYMMDD END_YYYYMMDD [--workers N]
+    python compute_freqbias.py START_YYYYMMDD END_YYYYMMDD [--pf-only]
+                               [--radius-km R] [--obs-window-h H]
+
+The optional spatial/temporal tolerance works as in 01_prepare_dataset.py;
+output then goes to DATA_freqbias/<run tag>_r<R>km_t<H>h/.
 
 Output:
-    {PATH_FREQBIAS}/freqbias_results.csv
+    {PATH_FREQBIAS}/freqbias_results.csv              (totals per type/threshold/group)
+    {PATH_FREQBIAS}/freqbias_counts_by_step.parquet   (same sums per forecast date and
+                                                       step, so two systems can be
+                                                       compared on common cases with
+                                                       compare_freqbias.py)
 """
 
 import sys
@@ -55,7 +63,9 @@ from utils import (
     valid_date_hour, find_synop_bufr,
     build_orog_filter, read_synop_df, extract_synop_arrays_df, apply_orog_filter,
     read_synop_raw, extract_synop_arrays,
-    classify_synop, load_ens_grib, build_station_batch_index,
+    classify_synop, load_ens_grib,
+    build_station_neighbourhood, member_hits, expand_hours,
+    apply_obs_time_window, observed_types, tolerance_suffix,
 )
 
 ACTIVE_TYPES = [t for t in PTYPE_CODES if SYNOP_CODES.get(t)]
@@ -91,7 +101,9 @@ def process_date(
     raw_path_override: Path | None = None,
     prate_path_override: Path | None = None,
     obs_cache: dict | None = None,
-) -> dict:
+    pf_only: bool = False,
+    radius_km: float = 0.0,
+) -> tuple[dict, list]:
     """
     Process one forecast date using the same 4-phase approach as prectype_verif.
 
@@ -101,6 +113,11 @@ def process_date(
     obs_cache:           pre-computed obs DataFrames keyed by (valid_date, valid_hour),
                          built in main() BEFORE any earthkit GRIB loading to avoid the
                          earthkit/metview eccodes conflict.
+    pf_only:             drop the control forecast (use the perturbed members only).
+    radius_km:           spatial tolerance (any grid point within radius_km).
+
+    Returns (counts, rows): counts summed over the date, and one row per
+    (step, type, threshold) with the same sums for common-case comparisons.
     """
     raw_dir = raw_path_override if raw_path_override else _cfg.PATH_RAW
     # Try new naming first (raw_{fdate}.grib), then old (Prectype_raw_VERIF_{fdate}.grib)
@@ -108,7 +125,7 @@ def process_date(
     if not grib_path.exists():
         grib_path = raw_dir / f"Prectype_raw_VERIF_{fdate}.grib"
     if not grib_path.exists():
-        return {}
+        return {}, []
 
     # Separate prate file (old archive format)
     prate_path: Path | None = None
@@ -120,11 +137,11 @@ def process_date(
     print(f"    {fdate}: loading GRIB ...", flush=True)
     try:
         ptype_vals, prate_vals, field_steps, grid_lats, grid_lons = load_ens_grib(
-            grib_path, PARAM_PTYPE, PARAM_PRATE, prate_path=prate_path
+            grib_path, PARAM_PTYPE, PARAM_PRATE, prate_path=prate_path, pf_only=pf_only
         )
     except Exception as e:
         print(f"  WARNING {fdate}: {e}", flush=True)
-        return {}
+        return {}, []
     print(f"    {fdate}: GRIB loaded, building step_obs ...", flush=True)
 
     # ── Phase 2 ──────────────────────────────────────────────────────────────
@@ -145,29 +162,31 @@ def process_date(
             step_obs[step] = obs_df
 
     if not step_obs:
-        return {}
+        return {}, []
 
     # ── Phase 3 ──────────────────────────────────────────────────────────────
-    grid_idx_for_unique, inverse_idx, n_per_step = build_station_batch_index(
-        grid_lats, grid_lons, step_obs
+    # (n_unique, k): nearest grid point + all within radius_km (k = 1 if strict)
+    grid_idx_for_unique, inverse_idx, n_per_step = build_station_neighbourhood(
+        grid_lats, grid_lons, step_obs, radius_km
     )
 
     # ── Phase 4 ──────────────────────────────────────────────────────────────
     counts  = _empty_counts()
+    rows: list = []
     cursor  = 0
 
     for (step, obs_df), n_st in zip(step_obs.items(), n_per_step):
         grp = _STEP_TO_GROUP[step]
 
         step_inv = inverse_idx[cursor : cursor + n_st]
-        grid_idx = grid_idx_for_unique[step_inv]   # (n_st,)
+        grid_idx = grid_idx_for_unique[step_inv]   # (n_st, k)
         cursor  += n_st
 
         mask        = field_steps == step
-        ptype_st    = ptype_vals[mask][:, grid_idx]   # (n_members, n_st)
-        prate_st    = prate_vals[mask][:, grid_idx]   # (n_members, n_st)
+        ptype_st    = ptype_vals[mask][:, grid_idx]   # (n_members, n_st, k)
+        prate_st    = prate_vals[mask][:, grid_idx]   # (n_members, n_st, k)
 
-        obs_bins = classify_synop(obs_df["ww"].values, SYNOP_CODES)
+        obs_bins = observed_types(obs_df, SYNOP_CODES)
 
         n_mem = ptype_st.shape[0]   # number of members for this step
 
@@ -183,16 +202,23 @@ def process_date(
 
             for thr in BIAS_THRESHOLDS:
                 # Fraction of members that forecast this ptype AND prate >= thr
-                # Shape: (n_st,), values 0.0–1.0
-                member_hits = (np.isin(ptype_st, combine_codes) & (prate_st >= thr)).astype(np.float32)
-                fractions   = member_hits.mean(axis=0)   # (n_st,)
+                # at any of the station's k grid points.  Shape: (n_st,), 0.0–1.0
+                hits      = member_hits(ptype_st, prate_st, combine_codes, thr).astype(np.float32)
+                fractions = hits.mean(axis=0)   # (n_st,)
 
+                sum_prob, sum_obs = float(fractions.sum()), int(obs_vec.sum())
                 key = (ptype_name, thr, grp)
-                counts[key]["sum_prob"] += float(fractions.sum())
-                counts[key]["sum_obs"]  += int(obs_vec.sum())
+                counts[key]["sum_prob"] += sum_prob
+                counts[key]["sum_obs"]  += sum_obs
                 counts[key]["n"]        += len(obs_vec)
+                rows.append({
+                    "forecast_date": fdate, "forecast_step": int(step),
+                    "lead_time_group": grp, "type": ptype_name,
+                    "threshold_mmh": thr, "sum_prob": sum_prob,
+                    "sum_obs": sum_obs, "n": len(obs_vec),
+                })
 
-    return counts
+    return counts, rows
 
 
 def merge_counts(all_counts: list[dict]) -> dict:
@@ -257,12 +283,27 @@ def main() -> None:
                              "station dedup) or 'metview' (obsfilter – matches the "
                              "original reference pipeline exactly, but slower and uses "
                              "whatever WMO station database is installed now).")
+    parser.add_argument("--pf-only", action="store_true",
+                        help="Drop the control forecast and use only the perturbed "
+                             "members (equal ensemble size when comparing systems).")
+    parser.add_argument("--radius-km", type=float, default=0.0,
+                        help="Spatial tolerance: a member counts if it forecasts the "
+                             "type at ANY grid point within this radius of the station "
+                             "(default 0 = nearest grid point only).")
+    parser.add_argument("--obs-window-h", type=int, default=0,
+                        help="Temporal tolerance: the type counts as observed if the "
+                             "station reported it at any hour within +/- this many "
+                             "hours of the valid time (default 0 = valid time only).")
     args = parser.parse_args()
+    if args.obs_window_h > 0 and args.obs_source != "eccodes":
+        parser.error("--obs-window-h needs --obs-source eccodes")
 
-    # Rebuild RUN_TAG-dependent paths from CLI args
-    run_tag = f"{args.season}_{args.stream}_{args.expver}"
+    # Rebuild RUN_TAG-dependent paths from CLI args.  Raw GRIB is shared by
+    # all tolerance settings; the results get the tolerance suffix.
+    base_tag = f"{args.season}_{args.stream}_{args.expver}"
+    run_tag  = base_tag + tolerance_suffix(args.radius_km, args.obs_window_h)
     _cfg.RUN_TAG       = run_tag
-    _cfg.PATH_RAW      = _cfg._BASE / "VERIF_ptype_all" / "raw"           / run_tag
+    _cfg.PATH_RAW      = _cfg._BASE / "VERIF_ptype_all" / "raw"           / base_tag
     _cfg.PATH_FREQBIAS = _cfg._BASE / "VERIF_ptype_all" / "DATA_freqbias" / run_tag
     _cfg.PATH_SYNOP    = _cfg._BASE / "VERIF_ptype_all" / "SYNOP"         / args.season
     _cfg.PATH_FREQBIAS.mkdir(parents=True, exist_ok=True)
@@ -287,6 +328,8 @@ def main() -> None:
     if prate_dir:
         print(f"Prate dir  : {prate_dir}")
     print(f"Dates      : {args.start_date} → {args.end_date} ({len(fdates)} days)")
+    print(f"Members    : {'perturbed only (CF dropped)' if args.pf_only else 'all in GRIB'}")
+    print(f"Tolerance  : radius {args.radius_km:g} km, obs window +/- {args.obs_window_h} h")
     print(f"Thresholds : {BIAS_THRESHOLDS} mm/h\n")
 
     # ── Phase A: Load SYNOP obs ────────────────────────────────────────────────
@@ -306,6 +349,8 @@ def main() -> None:
             if step not in bias_steps:
                 continue
             needed.add(valid_date_hour(fdate, step))
+    anchors = set(needed)
+    needed  = expand_hours(anchors, args.obs_window_h)   # neighbouring hours too
 
     needed_dates = sorted({vd for vd, _ in needed})
     raw_arrays_cache: dict = {}
@@ -370,15 +415,25 @@ def main() -> None:
     n_obs = sum(1 for v in obs_cache.values() if v is not None and len(v) > 0)
     print(f"  {n_obs}/{len(obs_cache)} (date, hour) pairs have valid obs\n")
 
+    if args.obs_window_h > 0:
+        print(f"Applying +/- {args.obs_window_h} h observation window ...")
+        windowed  = apply_obs_time_window(obs_cache, args.obs_window_h, SYNOP_CODES)
+        obs_cache = {k: windowed[k] for k in anchors if k in windowed}
+        print("  done\n")
+
     t0 = datetime.now()
     all_counts = []
+    all_rows: list = []
 
     for i, fdate in enumerate(fdates, 1):
         print(f"  [{i}/{len(fdates)}] processing {fdate} ...", flush=True)
         try:
-            result = process_date(fdate, orog_tree, orog_values, raw_dir, prate_dir, obs_cache)
+            result, rows = process_date(fdate, orog_tree, orog_values, raw_dir,
+                                        prate_dir, obs_cache, args.pf_only,
+                                        args.radius_km)
             if result:
                 all_counts.append(result)
+                all_rows.extend(rows)
         except Exception as e:
             print(f"  WARNING {fdate}: {e}", flush=True)
         print(f"  [{i}/{len(fdates)}] done {fdate}", flush=True)
@@ -390,6 +445,9 @@ def main() -> None:
     suffix = "" if args.obs_source == "eccodes" else f"_{args.obs_source}"
     out_path = _cfg.PATH_FREQBIAS / f"freqbias_results{suffix}.csv"
     df_out.to_csv(out_path, index=False, float_format="%.4f")
+    by_step_path = _cfg.PATH_FREQBIAS / f"freqbias_counts_by_step{suffix}.parquet"
+    pd.DataFrame(all_rows).to_parquet(by_step_path, index=False)
+    print(f"Per-step counts saved to {by_step_path}")
 
     elapsed = (datetime.now() - t0).total_seconds()
     print(f"Results saved to {out_path}")
